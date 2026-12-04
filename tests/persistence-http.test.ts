@@ -115,10 +115,11 @@ test("HTTP 接口拒绝缺失身份、未知字段与跨客户读取", async t =
   assert.equal(wrongType.status, 415);
 });
 
-test("完整 HTTP 验收经过报价、扣料、结算、退差及现金报表", async () => {
+test("完整 HTTP 验收经过报价、扣料、结算、退差、质保返修及接续投诉", async () => {
   const result = await demo();
   assert.deepEqual(result, {
     工单: "completed", 材料不足拦截: "STOCK_SHORT",
-    报价与原账单金额分: 13700, 售后结算金额分: 12500, 结算净收分: 12500,
+    报价与原账单金额分: 13700, 售后结算金额分: 12500,
+    返修是否另出账单: "免费无账单", 接续投诉链条: "warranty-1>warranty-2", 结算净收分: 12500,
   });
 });

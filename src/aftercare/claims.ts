@@ -4,6 +4,9 @@ import { authorizeCustomer } from "../intake/orders.js";
 import type { Order } from "../intake/orders.js";
 import { applyCredit, lineNet } from "../settlement/invoice.js";
 import type { Invoice } from "../settlement/invoice.js";
+import type { Revisit, RevisitBook } from "./revisits.js";
+
+export type { Revisit, RevisitBook, RevisitInvoice, RevisitInvoiceBook } from "./revisits.js";
 
 export interface ClaimInput {
   id: string;
@@ -11,6 +14,7 @@ export interface ClaimInput {
   kind: "warranty" | "charge";
   issue: string;
   sha256: string;
+  followOf?: string;
 }
 export interface Claim extends ClaimInput {
   orderId: string;
@@ -23,6 +27,24 @@ export interface Claim extends ClaimInput {
   resolved?: { note: string; stamp: Stamp };
 }
 export type ClaimBook = Record<string, Claim>;
+
+/** 返修生命周期仍在占用班次或材料的状态。 */
+const ACTIVE_REVISIT_STATUSES: ReadonlySet<Revisit["status"]> = new Set([
+  "scheduled", "diagnosis", "awaiting-quote", "quoted", "repairing",
+]);
+
+export function activeRevisit(book: RevisitBook, claimId: string): Revisit | undefined {
+  const revisit = Object.values(book).find(item => item.claimId === claimId);
+  return revisit && ACTIVE_REVISIT_STATUSES.has(revisit.status) ? revisit : undefined;
+}
+
+function warrantyAncestor(book: ClaimBook, followOf: string): Claim {
+  const ancestor = found(book[followOf], "同源售后单");
+  requireRule(ancestor.kind === "warranty" && ancestor.coveredUntil !== undefined,
+    "FOLLOW_WARRANTY", "只有在保受理过的质保售后可以接续投诉");
+  requireRule(ancestor.resolved, "FOLLOW_OPEN", "应等前次售后结案后再登记同一故障的投诉");
+  return ancestor;
+}
 
 export function openClaim(
   book: ClaimBook, order: Order, invoice: Invoice, input: ClaimInput, stamp: Stamp,
@@ -46,11 +68,37 @@ export function openClaim(
   };
   if (input.kind === "warranty") {
     const until = invoice.billed.at + millis(line.warrantyDays);
-    requireRule(line.warrantyDays > 0 && stamp.at < until, "WARRANTY_ENDED", "该项目没有适用的在保期限");
-    claim.coveredUntil = until;
+    if (input.followOf) {
+      const ancestorId = identifier(input.followOf, "同源售后单号");
+      const ancestor = warrantyAncestor(book, ancestorId);
+      requireRule(ancestor.orderId === order.id && ancestor.lineId === lineId,
+        "FOLLOW_SCOPE", "接续投诉必须针对同一工单的同一故障项目", 400);
+      // 受理时仍在质保内的同一故障，其资格沿首次受理固定的期限延续；
+      // 即使后续因排不上技师越过期限，也按已受理资格办理。
+      claim.coveredUntil = ancestor.coveredUntil;
+      claim.followOf = ancestorId;
+    } else {
+      requireRule(line.warrantyDays > 0 && stamp.at < until, "WARRANTY_ENDED", "该项目没有适用的在保期限");
+      claim.coveredUntil = until;
+    }
+  } else {
+    requireRule(input.followOf === undefined, "FOLLOW_KIND", "接续投诉仅适用于质保售后", 400);
   }
   book[id] = claim;
   return claim;
+}
+
+/** 同一故障的受理链条：从最早一次质保受理到当前售后。 */
+export function claimChain(book: ClaimBook, claim: Claim): Claim[] {
+  const chain: Claim[] = [];
+  let current: Claim | undefined = claim;
+  const guard = new Set<string>();
+  while (current && !guard.has(current.id)) {
+    guard.add(current.id);
+    chain.unshift(current);
+    current = current.followOf ? book[current.followOf] : undefined;
+  }
+  return chain;
 }
 
 export function claimsForOrder(book: ClaimBook, orderId: string): Claim[] {
@@ -94,10 +142,15 @@ export function assessClaim(
   return claim;
 }
 
-export function resolveClaim(claim: Claim, invoice: Invoice, noteValue: string, stamp: Stamp): Claim {
+export function resolveClaim(
+  claim: Claim, invoice: Invoice, revisits: RevisitBook, noteValue: string, stamp: Stamp,
+): Claim {
   role(stamp.by, "reviewer");
   requireRule(!claim.resolved && claim.assessment, "CLAIM_STAGE", "售后尚未认定或已结案");
   requireRule(claim.invoiceId === invoice.id, "CLAIM_INVOICE", "售后与账单不一致");
+  const blocking = activeRevisit(revisits, claim.id);
+  requireRule(!blocking, "CLAIM_REVISIT_OPEN",
+    "返修预约 " + (blocking?.id ?? "") + " 仍占用班次或材料，不能提前结案");
   const note = text(noteValue, "结案说明", 800);
   if (claim.assessment.remedy === "refund") {
     applyCredit(invoice, claim.id, claim.lineId, claim.assessment.cents, note, stamp);

@@ -16,7 +16,8 @@ export function roster(ledger: Ledger, areaInput: string, query: Window, actor: 
     const start = Math.max(shift.start, query.start);
     const end = Math.min(shift.end, query.end);
     const reserved = visits.filter(visit =>
-      visit.shift === shift.id && visit.status !== "cancelled" && intersects(visit.start, visit.end, start, end))
+      visit.shift === shift.id && visit.status !== "cancelled" && visit.status !== "noshow"
+      && intersects(visit.start, visit.end, start, end))
       .sort((a, b) => a.start - b.start)
       .map(visit => ({
         id: visit.id, order: visit.orderId, status: visit.status,

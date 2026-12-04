@@ -1,4 +1,4 @@
-import { found, identifier, integer, requireRule, role, text, total } from "../domain/shared.js";
+import { distinct, found, identifier, integer, requireRule, role, text, total } from "../domain/shared.js";
 import type { Stamp } from "../domain/shared.js";
 import type { Quote } from "../offer/quotes.js";
 import type { Visit } from "./calendar.js";
@@ -10,7 +10,8 @@ export interface InventoryItem {
 }
 export interface StockHold {
   visitId: string;
-  quoteId: string;
+  quoteId?: string;
+  claimId?: string;
   area: string;
   items: Array<{ code: string; quantity: number; used?: number }>;
   state: "held" | "released" | "consumed";
@@ -72,6 +73,64 @@ export function holdParts(stock: Warehouse, area: string, visit: Visit, quote: Q
   }
   const hold: StockHold = {
     visitId: visit.id, quoteId: quote.id, area, items, state: "held", opened: stamp,
+  };
+  stock.holds[visit.id] = hold;
+  return hold;
+}
+
+export interface PlannedPart {
+  code: string;
+  quantity: number;
+}
+
+/** 返修在诊断前也要占用可能携带的真实材料。 */
+export function holdRevisitParts(
+  stock: Warehouse, area: string, visit: Visit, claimId: string, parts: PlannedPart[], stamp: Stamp,
+): StockHold {
+  role(stamp.by, "desk");
+  requireRule(visit.claimId === claimId, "HOLD_CLAIM", "预留与返修售后不一致");
+  requireRule(!stock.holds[visit.id], "HOLD_EXISTS", "预约已有库存预留");
+  const items = parts.map(part => ({
+    code: identifier(part.code, "材料编号"),
+    quantity: integer(part.quantity, "携带数量", 1, 1000),
+  }));
+  requireRule(items.length > 0, "HOLD_EMPTY", "返修至少要预留一项材料", 400);
+  distinct(items.map(item => item.code), "返修材料");
+  for (const item of items) {
+    const balance = stockBalance(stock, area, item.code);
+    requireRule(balance.available >= item.quantity, "STOCK_SHORT", "区域库存不足：" + item.code);
+  }
+  const hold: StockHold = {
+    visitId: visit.id, claimId, area, items, state: "held", opened: stamp,
+  };
+  stock.holds[visit.id] = hold;
+  return hold;
+}
+
+/** 改约时按新的携带计划重建预留；任一材料不足则整体失败，原预留保持不变。 */
+export function replaceRevisitHold(
+  stock: Warehouse, area: string, visit: Visit, claimId: string, parts: PlannedPart[], stamp: Stamp,
+): StockHold {
+  const previous = found(stock.holds[visit.id], "返修库存预留");
+  requireRule(previous.state === "held" && previous.claimId === claimId,
+    "HOLD_STATE", "原返修预留已关闭，不能改约重建");
+  const items = parts.map(part => ({
+    code: identifier(part.code, "材料编号"),
+    quantity: integer(part.quantity, "携带数量", 1, 1000),
+  }));
+  requireRule(items.length > 0, "HOLD_EMPTY", "返修至少要预留一项材料", 400);
+  distinct(items.map(item => item.code), "返修材料");
+  for (const item of items) {
+    const balance = stockBalance(stock, area, item.code);
+    const planned = previous.items.find(held => held.code === item.code);
+    // 原预留数量在重建时仍被自己占用，计算可用量时先加回。
+    const available = balance.available + (planned?.quantity ?? 0);
+    requireRule(available >= item.quantity, "STOCK_SHORT", "区域库存不足：" + item.code);
+  }
+  previous.state = "released";
+  previous.closed = stamp;
+  const hold: StockHold = {
+    visitId: visit.id, claimId, area, items, state: "held", opened: stamp,
   };
   stock.holds[visit.id] = hold;
   return hold;

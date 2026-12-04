@@ -44,10 +44,43 @@ const shapes = {
   "work.confirm": { ...visit, ...digest },
   "payment.record": { ...receipt, channel: S },
   "refund.record": { ...receipt },
-  "claim.open": { ...order, ...id, lineId: S, kind: S, issue: S, sha256: S },
+  "claim.open": { ...order, ...id, lineId: S, kind: S, issue: S, sha256: S, "followOf?": S },
   "claim.note": { ...claim, ...note, "sha256?": S },
   "claim.assess": { ...claim, ...note, remedy: S, cents: N },
   "claim.resolve": { ...claim, ...note },
+  "revisit.windows": {
+    ...claim, start: N, end: N, durationMinutes: N, parts: [{ code: S, quantity: N }],
+  },
+  "revisit.schedule": {
+    claim: S, ...id, shift: S, start: N, end: N, durationMinutes: N,
+    parts: [{ code: S, quantity: N }],
+  },
+  "revisit.move": {
+    revisit: S, shift: S, start: N, end: N, parts: [{ code: S, quantity: N }],
+  },
+  "revisit.cancel": { revisit: S, ...why },
+  "revisit.noshow": { revisit: S, ...why },
+  "revisit.begin": { revisit: S },
+  "revisit.diagnose": {
+    revisit: S, finding: S, cause: S, sha256: S,
+    lines: [{ lineId: S, note: S }],
+  },
+  "revisit.cause": { revisit: S, cause: S, ...note },
+  "revisit.evidence": {
+    revisit: S, ...id, lineId: S, kind: S, sha256: S, ...note,
+  },
+  "revisit.work": {
+    revisit: S, lineId: S, branch: S, quantity: N, evidenceIds: [S], outcome: S,
+  },
+  "revisit.quote": {
+    revisit: S, ...id, validUntil: N, selections: [{ code: S, quantity: N, scope: S }],
+  },
+  "revisit.quote.confirm": { revisit: S, digest: S, acceptedLines: [S] },
+  "revisit.quote.decline": { revisit: S, ...why },
+  "revisit.completion.send": { revisit: S },
+  "revisit.completion.object": { revisit: S, ...digest, ...why },
+  "revisit.completion.confirm": { revisit: S, ...digest },
+  "revisit.payment": { invoice: S, id: S, cents: N, channel: S },
 } as const satisfies Record<keyof ActionInputs, Shape>;
 
 export function object(value: unknown, name: string): Record<string, unknown> {

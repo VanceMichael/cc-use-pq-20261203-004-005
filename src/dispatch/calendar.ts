@@ -1,4 +1,4 @@
-import { distinct, found, identifier, integer, intersects, interval, requireRule, role } from "../domain/shared.js";
+import { distinct, found, identifier, integer, intersects, interval, requireRule, role, text } from "../domain/shared.js";
 import type { Stamp } from "../domain/shared.js";
 import { ensureOpen, linkVisit, restoreVisitAvailability } from "../intake/orders.js";
 import type { Order } from "../intake/orders.js";
@@ -16,11 +16,14 @@ export interface Window {
   start: number;
   end: number;
 }
-export type VisitStatus = "scheduled" | "onsite" | "finished" | "cancelled";
+export type VisitKind = "service" | "revisit";
+export type VisitStatus = "scheduled" | "onsite" | "finished" | "cancelled" | "noshow";
 export interface Visit extends Window {
   id: string;
   orderId: string;
-  quoteId: string;
+  quoteId?: string;
+  claimId?: string;
+  kind: VisitKind;
   employee: string;
   shift: string;
   scheduled: Stamp;
@@ -64,29 +67,36 @@ function applicable(shift: Shift, order: Order): boolean {
 
 function conflicts(calendar: Calendar, employee: string, window: Window, except?: string): Visit[] {
   return Object.values(calendar.visits).filter(visit =>
-    visit.id !== except && visit.employee === employee && visit.status !== "cancelled"
+    visit.id !== except && visit.employee === employee &&
+    visit.status !== "cancelled" && visit.status !== "noshow"
     && intersects(visit.start, visit.end, window.start, window.end));
 }
 
 function checkWindow(
-  calendar: Calendar, order: Order, quote: Quote, shiftId: string, window: Window,
-  stamp: Stamp, except?: string,
+  calendar: Calendar, order: Order, quote: Quote | undefined, shiftId: string, window: Window,
+  stamp: Stamp, except?: string, durationMillis?: number,
 ): Shift {
   const shift = found(calendar.shifts[identifier(shiftId)], "班次");
   interval(window.start, window.end);
   requireRule(applicable(shift, order), "SKILL_AREA", "班次不覆盖该服务或区域");
   requireRule(window.start >= Math.max(shift.start, stamp.at) && window.end <= shift.end,
     "SHIFT_WINDOW", "预约时段必须落在未来的班次内");
-  requireRule(window.end - window.start >= quote.durationMinutes * MINUTE,
-    "WINDOW_DURATION", "预约时段短于确认报价所需工时");
+  const needed = durationMillis ?? (quote ? quote.durationMinutes * MINUTE : 0);
+  requireRule(window.end - window.start >= needed,
+    "WINDOW_DURATION", "预约时段短于该次上门所需工时");
   requireRule(!conflicts(calendar, shift.employee, window, except).length,
     "WINDOW_OCCUPIED", "该技师已有重叠预约");
   return shift;
 }
 
 export function offerWindows(calendar: Calendar, order: Order, quote: Quote, horizon: Window, at: number) {
+  return offerShiftWindows(calendar, order, quote.durationMinutes * MINUTE, horizon, at);
+}
+
+export function offerShiftWindows(
+  calendar: Calendar, order: Order, durationMillis: number, horizon: Window, at: number,
+) {
   interval(horizon.start, horizon.end);
-  const duration = quote.durationMinutes * MINUTE;
   const output: Array<Window & { shift: string; employee: string }> = [];
   for (const shift of Object.values(calendar.shifts)) {
     if (!applicable(shift, order)) {
@@ -94,18 +104,18 @@ export function offerWindows(calendar: Calendar, order: Order, quote: Quote, hor
     }
     let head = Math.max(shift.start, horizon.start, at);
     const end = Math.min(shift.end, horizon.end);
-    if (end - head < duration) {
+    if (end - head < durationMillis) {
       continue;
     }
     const busy = conflicts(calendar, shift.employee, { start: head, end })
       .sort((a, b) => a.start - b.start);
     for (const visit of busy) {
-      if (visit.start - head >= duration) {
+      if (visit.start - head >= durationMillis) {
         output.push({ shift: shift.id, employee: shift.employee, start: head, end: visit.start });
       }
       head = Math.max(head, visit.end);
     }
-    if (end - head >= duration) {
+    if (end - head >= durationMillis) {
       output.push({ shift: shift.id, employee: shift.employee, start: head, end });
     }
   }
@@ -123,7 +133,7 @@ export function scheduleVisit(
   const shift = checkWindow(calendar, order, quote, shiftId, window, stamp);
   linkVisit(order, id);
   const visit: Visit = {
-    id, orderId: order.id, quoteId: quote.id, employee: shift.employee,
+    id, orderId: order.id, quoteId: quote.id, kind: "service", employee: shift.employee,
     shift: shift.id, start: window.start, end: window.end,
     status: "scheduled", scheduled: stamp, moves: [],
   };
@@ -157,6 +167,47 @@ export function cancelVisit(order: Order, visit: Visit, reason: string, stamp: S
   restoreVisitAvailability(order, visit.id);
   visit.status = "cancelled";
   visit.cancelled = { stamp, reason };
+  return visit;
+}
+
+export function movePlannedVisit(
+  calendar: Calendar, order: Order, visit: Visit, shiftId: string,
+  window: Window, durationMillis: number, stamp: Stamp,
+): Visit {
+  role(stamp.by, "desk");
+  requireRule(visit.status === "scheduled", "VISIT_STAGE", "只有尚未开始的预约可以改约");
+  const shift = checkWindow(calendar, order, undefined, shiftId, window, stamp, visit.id, durationMillis);
+  visit.moves.push({
+    window: { start: visit.start, end: visit.end }, shift: visit.shift,
+    employee: visit.employee, stamp,
+  });
+  visit.start = window.start;
+  visit.end = window.end;
+  visit.shift = shift.id;
+  visit.employee = shift.employee;
+  return visit;
+}
+
+export function cancelPlannedVisit(visit: Visit, reason: string, stamp: Stamp): Visit {
+  role(stamp.by, "desk");
+  requireRule(visit.status === "scheduled", "VISIT_STAGE", "只有尚未开始的返修预约可以取消");
+  visit.status = "cancelled";
+  visit.cancelled = { stamp, reason: text(reason, "取消原因") };
+  return visit;
+}
+
+/** 未遇到住户：柜台可在任何时刻登记，被派技师可在预约窗口内登记。 */
+export function markNoShow(visit: Visit, reason: string, stamp: Stamp): Visit {
+  if (stamp.by.role === "technician") {
+    assigned(visit, stamp);
+    requireRule(stamp.at >= visit.start && stamp.at < visit.end,
+      "VISIT_TIME", "技师只能在预约窗口内登记未遇住户");
+  } else {
+    role(stamp.by, "desk");
+  }
+  requireRule(visit.status === "scheduled", "VISIT_STAGE", "只有尚未开始的预约可登记未遇住户");
+  visit.status = "noshow";
+  visit.cancelled = { stamp, reason: text(reason, "未遇住户说明") };
   return visit;
 }
 

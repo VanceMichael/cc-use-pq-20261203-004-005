@@ -96,22 +96,26 @@ export function invoiceBalance(invoice: Invoice, withheldCents = 0) {
   };
 }
 
-function checkReceipt(book: InvoiceBook, idValue: string): string {
+function checkReceipt(
+  book: InvoiceBook, idValue: string, extraReceipts: ReadonlySet<string> = new Set(),
+): string {
   const id = identifier(idValue, "收退款凭单");
   for (const invoice of Object.values(book)) {
     requireRule(!invoice.payments.some(payment => payment.id === id) &&
                 !invoice.refunds.some(refund => refund.id === id),
                 "RECEIPT_EXISTS", "该收退款凭单已登记");
   }
+  requireRule(!extraReceipts.has(id), "RECEIPT_EXISTS", "该收退款凭单已登记");
   return id;
 }
 
 export function settlePayment(
   book: InvoiceBook, invoice: Invoice, id: string, cents: number,
   channel: Payment["channel"], withheld: number, stamp: Stamp,
+  extraReceipts: ReadonlySet<string> = new Set(),
 ): Payment {
   role(stamp.by, "finance");
-  const paymentId = checkReceipt(book, id);
+  const paymentId = checkReceipt(book, id, extraReceipts);
   integer(cents, "收款金额", 1, Number.MAX_SAFE_INTEGER);
   requireRule(channel === "bank" || channel === "counter", "CHANNEL", "收款渠道无效", 400);
   requireRule(cents <= invoiceBalance(invoice, withheld).collectible, "PAYMENT_LIMIT", "收款超过可收金额");
@@ -120,9 +124,12 @@ export function settlePayment(
   return entry;
 }
 
-export function settleRefund(book: InvoiceBook, invoice: Invoice, id: string, cents: number, stamp: Stamp): Refund {
+export function settleRefund(
+  book: InvoiceBook, invoice: Invoice, id: string, cents: number, stamp: Stamp,
+  extraReceipts: ReadonlySet<string> = new Set(),
+): Refund {
   role(stamp.by, "finance");
-  const refundId = checkReceipt(book, id);
+  const refundId = checkReceipt(book, id, extraReceipts);
   integer(cents, "退款金额", 1, Number.MAX_SAFE_INTEGER);
   requireRule(cents <= invoiceBalance(invoice).refundable, "REFUND_LIMIT", "退款超过已确认的应退金额");
   const entry = { id: refundId, cents, stamp };

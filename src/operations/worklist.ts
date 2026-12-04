@@ -4,6 +4,7 @@ import type { Ledger } from "../persistence/database.js";
 import type { State } from "../persistence/state.js";
 import type { Order } from "../intake/orders.js";
 import { claimsForOrder, withheldTotal } from "../aftercare/claims.js";
+import { revisitsForClaim } from "../aftercare/revisits.js";
 import { invoiceBalance } from "../settlement/invoice.js";
 import { currentCompletion } from "../field/work.js";
 import { quoteHistory } from "../offer/quotes.js";
@@ -12,7 +13,10 @@ import { stockBalance } from "../dispatch/materials.js";
 const stages = [
   "prepare-quote", "await-confirmation", "await-stock", "await-booking",
   "await-visit", "visit-late", "onsite", "await-signoff", "signoff-objected",
-  "payment-due", "refund-due", "review-claim", "resolved", "cancelled",
+  "payment-due", "refund-due", "review-claim",
+  "revisit-booking", "revisit-await", "revisit-onsite", "revisit-quote",
+  "revisit-charge-due", "revisit-late",
+  "resolved", "cancelled",
 ] as const;
 export type Stage = (typeof stages)[number];
 
@@ -32,6 +36,10 @@ function mainStage(state: State, order: Order, at: number): DeskRow {
   }
   const claim = claimsForOrder(state.claims, order.id).find(x => !x.resolved);
   if (claim) {
+    const revisitStage = revisitStageFor(state, claim.id, at);
+    if (revisitStage) {
+      return item(revisitStage.stage, revisitStage.since, revisitStage.detail);
+    }
     return item("review-claim", claim.opened.at, [claim.id, claim.lineId]);
   }
   const invoice = order.invoice ? state.invoices[order.invoice] : undefined;
@@ -69,6 +77,44 @@ function mainStage(state: State, order: Order, at: number): DeskRow {
   const active = quoteHistory(state.quotes, order.id)
     .find(quote => !quote.declined && quote.supersededAt === undefined && at < quote.validUntil);
   return active ? item("await-confirmation", active.published.at, [active.id]) : item("prepare-quote", order.opened.at);
+}
+
+function revisitStageFor(
+  state: State, claimId: string, at: number,
+): { stage: Stage; since: number; detail: string[] } | undefined {
+  const latest = revisitsForClaim(state.revisits, claimId).at(-1);
+  if (!latest) {
+    const claim = state.claims[claimId];
+    return claim?.assessment?.remedy === "revisit"
+      ? { stage: "revisit-booking", since: claim.assessment.stamp.at, detail: [claimId] }
+      : undefined;
+  }
+  const visit = state.calendar.visits[latest.visitId];
+  const detail = [latest.id, latest.visitId];
+  switch (latest.status) {
+    case "scheduled":
+      return visit && at >= visit.end
+        ? { stage: "revisit-late", since: visit.end, detail }
+        : { stage: "revisit-await", since: latest.scheduled.at, detail };
+    case "diagnosis":
+    case "repairing":
+      return { stage: "revisit-onsite", since: visit?.started?.at ?? latest.scheduled.at, detail };
+    case "awaiting-quote":
+    case "quoted":
+      return { stage: "revisit-quote", since: latest.diagnosis?.recorded.at ?? latest.scheduled.at, detail };
+    case "completed": {
+      if (latest.invoiceId) {
+        const invoice = state.revisitInvoices[latest.invoiceId];
+        return { stage: "revisit-charge-due", since: invoice?.billed.at ?? latest.scheduled.at, detail };
+      }
+      return undefined;
+    }
+    case "cancelled":
+    case "noshow":
+      return { stage: "revisit-booking", since: latest.closed?.stamp.at ?? latest.scheduled.at, detail };
+    default:
+      return undefined;
+  }
 }
 
 export function deskQueue(ledger: Ledger, actor: Actor, stage: string | null, limit: number) {

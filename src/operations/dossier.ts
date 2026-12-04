@@ -64,6 +64,24 @@ export function finalDossier(ledger: Ledger, id: string, actor: Actor) {
     serviceDigest: fingerprint(termSections),
     ...termSections,
     aftercare: claimsForOrder(state.claims, order.id),
+    revisits: Object.values(state.revisits)
+      .filter(item => item.orderId === order.id)
+      .sort((a, b) => a.scheduled.at - b.scheduled.at || a.id.localeCompare(b.id))
+      .map(revisit => ({
+        id: revisit.id,
+        claimId: revisit.claimId,
+        visitId: revisit.visitId,
+        status: revisit.status,
+        scheduled: revisit.scheduled,
+        plannedParts: revisit.plannedParts,
+        diagnosis: revisit.diagnosis,
+        evidence: Object.values(revisit.evidence),
+        work: Object.values(revisit.work),
+        quote: revisit.quote,
+        completion: revisit.completion,
+        invoice: revisit.invoiceId ? state.revisitInvoices[revisit.invoiceId] : undefined,
+        closed: revisit.closed,
+      })),
     settlement: { payments: invoice.payments, refunds: invoice.refunds, credits: invoice.credits },
   };
 }

@@ -5,6 +5,8 @@ import type { Visit } from "../dispatch/calendar.js";
 import { intersects } from "../domain/shared.js";
 import { stockBalance } from "../dispatch/materials.js";
 import type { Invoice } from "../settlement/invoice.js";
+import type { Revisit } from "../aftercare/revisits.js";
+import { activeRevisit } from "../aftercare/claims.js";
 
 export interface Finding {
   code: string;
@@ -41,15 +43,23 @@ function checkOrder(state: State, order: Order, out: Finding[]): void {
 
 function checkVisit(state: State, visit: Visit, out: Finding[]): void {
   const { id } = visit;
-  const quote = state.quotes[visit.quoteId];
-  const shift = state.calendar.shifts[visit.shift];
   const order = state.orders[visit.orderId];
+  const shift = state.calendar.shifts[visit.shift];
+  if (visit.kind === "revisit") {
+    checkRevisitVisit(state, visit, out);
+    finding(out, shift?.employee === visit.employee && visit.start >= shift.start && visit.end <= shift.end
+      && shift.area === order?.location.area && shift.categories.includes(order.category),
+      "VISIT_SHIFT", id, "返修预约超出了技师班次承诺");
+    return;
+  }
+  const quote = state.quotes[visit.quoteId!];
   const hold = state.warehouse.holds[id];
   finding(out, order && quote?.orderId === order.id, "VISIT_SOURCE", id, "预约未关联到本工单的报价");
   finding(out, shift?.employee === visit.employee && visit.start >= shift.start && visit.end <= shift.end
     && shift.area === order?.location.area && shift.categories.includes(order.category),
     "VISIT_SHIFT", id, "预约超出了技师班次承诺");
-  const wanted = visit.status === "finished" ? "consumed" : visit.status === "cancelled" ? "released" : "held";
+  const wanted = visit.status === "finished" ? "consumed"
+    : visit.status === "cancelled" || visit.status === "noshow" ? "released" : "held";
   finding(out, hold?.state === wanted && hold.quoteId === visit.quoteId, "VISIT_STOCK", id, "预约与库存预留状态不同步");
   if (hold && quote) {
     const requested = quote.lines.filter(x => x.price.kind === "part");
@@ -82,10 +92,110 @@ function checkVisit(state: State, visit: Visit, out: Finding[]): void {
   }
 }
 
+function checkRevisitVisit(state: State, visit: Visit, out: Finding[]): void {
+  const { id } = visit;
+  const claim = visit.claimId ? state.claims[visit.claimId] : undefined;
+  const revisit = Object.values(state.revisits).find(item => item.visitId === id);
+  finding(out, claim && revisit?.claimId === claim.id && revisit.orderId === visit.orderId,
+    "REVISIT_SOURCE", id, "返修预约没有关联到有效售后单");
+  finding(out, claim?.assessment?.remedy === "revisit",
+    "REVISIT_ASSESS", id, "返修预约缺少复查认定");
+  const hold = state.warehouse.holds[id];
+  const terminal = visit.status === "cancelled" || visit.status === "noshow";
+  const wanted = visit.status === "finished" ? "consumed" : terminal ? "released" : "held";
+  finding(out, hold?.state === wanted && hold?.claimId === claim?.id,
+    "REVISIT_STOCK", id, "返修预约与库存预留状态不同步");
+  if (hold && revisit) {
+    finding(out, hold.items.length === revisit.plannedParts.length && hold.items.every(item =>
+      revisit.plannedParts.some(plan => plan.code === item.code && plan.quantity === item.quantity)),
+    "REVISIT_HOLD_TERMS", id, "返修预留未覆盖登记的携带材料");
+  }
+  if (revisit) {
+    finding(out, revisit.visitId === id, "REVISIT_VISIT", id, "返修单与预约引用不一致");
+    if (revisit.diagnosis) {
+      finding(out, revisit.diagnosis.lines.length > 0 && revisit.diagnosis.lines.every(line =>
+        claim && state.invoices[claim.invoiceId]?.lines.some(entry => entry.id === line.lineId)),
+      "REVISIT_DIAGNOSIS", id, "诊断没有指向原维修项目");
+    }
+    if (revisit.completion) {
+      const snapshot = {
+        revisitId: revisit.id, lines: revisit.completion.lines, sent: revisit.completion.sent,
+      };
+      finding(out, revisit.completion.digest === fingerprint(snapshot),
+        "REVISIT_COMPLETION_DIGEST", id, "返修完工单摘要与明细不一致");
+      for (const line of revisit.completion.lines) {
+        finding(out, line.evidenceIds.every(key =>
+          revisit.evidence[key]?.lineId === line.lineId),
+        "REVISIT_EVIDENCE", id, "返修完工明细引用了其他项目凭证");
+      }
+      if (revisit.status === "completed") {
+        finding(out, revisit.completion.accepted, "REVISIT_CONSENT", id, "返修完工缺少客户确认");
+      }
+    }
+    if (revisit.quote?.accepted) {
+      const accepted = revisit.quote.lines.filter(line => line.accepted);
+      const charged = revisit.completion?.lines.filter(line =>
+        line.branch === "charge") ?? [];
+      for (const line of charged) {
+        const quoted = accepted.find(entry => entry.id === line.lineId);
+        finding(out, quoted && line.quantity <= quoted.quantity,
+          "REVISIT_CHARGE_SCOPE", id, "收费施工超出客户同意的报价范围");
+      }
+    } else if (revisit.completion) {
+      finding(out, revisit.completion.lines.every(line => line.branch === "free"),
+        "REVISIT_FREE_ONLY", id, "新报价未同意时不能包含收费完工");
+    }
+    if (revisit.completion?.lines.some(line => line.branch === "charge" && line.quantity > 0)) {
+      finding(out, revisit.quote?.accepted !== undefined,
+        "REVISIT_CHARGE_CONSENT", id, "收费完工缺少客户已同意的新报价");
+    }
+    if (revisit.invoiceId) {
+      const invoice = state.revisitInvoices[revisit.invoiceId];
+      finding(out, invoice?.revisitId === revisit.id &&
+        invoice.completionDigest === revisit.completion?.digest,
+      "REVISIT_BILL_SOURCE", id, "返修账单无法回溯到已确认完工单");
+    }
+  }
+}
+
+function checkRevisitInvoices(state: State, out: Finding[]): void {
+  const seen = new Set<string>();
+  for (const invoice of Object.values(state.revisitInvoices)) {
+    const revisit = state.revisits[invoice.revisitId];
+    finding(out, revisit?.invoiceId === invoice.id && revisit.status === "completed",
+      "REVISIT_BILL", invoice.id, "返修账单没有对应的已完结返修");
+    finding(out, invoice.originalCents === total(invoice.lines.map(line => line.cents)),
+      "REVISIT_BILL_TOTAL", invoice.id, "返修账单合计不符");
+    for (const line of invoice.lines) {
+      const quoteLine = revisit?.quote?.lines.find(entry => entry.id === line.id);
+      finding(out, quoteLine?.accepted && quoteLine.price.cents === line.centsPerUnit &&
+        line.cents === line.centsPerUnit * line.units,
+      "REVISIT_BILL_TERMS", invoice.id, "返修账单偏离客户同意的单价");
+    }
+    finding(out, !seen.has(invoice.id), "REVISIT_BILL_DUPLICATE", invoice.id, "返修账单重复");
+    seen.add(invoice.id);
+  }
+}
+
+function checkOpenClaims(state: State, out: Finding[]): void {
+  for (const claim of Object.values(state.claims)) {
+    if (claim.resolved) {
+      finding(out, !activeRevisit(state.revisits, claim.id),
+        "CLAIM_OPEN_REVISIT", claim.id, "售后已结案但返修仍占用资源");
+    }
+    if (claim.followOf) {
+      const ancestor = state.claims[claim.followOf];
+      finding(out, ancestor?.kind === "warranty" && ancestor.orderId === claim.orderId &&
+        ancestor.lineId === claim.lineId && ancestor.coveredUntil === claim.coveredUntil,
+      "CLAIM_CHAIN", claim.id, "接续投诉链条不完整或质保资格未延续");
+    }
+  }
+}
+
 function checkOverlap(visits: Visit[], out: Finding[]): void {
   const byEmployee = new Map<string, Visit[]>();
   for (const visit of visits) {
-    if (visit.status === "cancelled") {
+    if (visit.status === "cancelled" || visit.status === "noshow") {
       continue;
     }
     const rows = byEmployee.get(visit.employee) ?? [];
@@ -171,6 +281,8 @@ export function reconcile(state: State): Finding[] {
   for (const invoice of Object.values(state.invoices)) {
     checkInvoice(state, invoice, receiptIds, findings);
   }
+  checkRevisitInvoices(state, findings);
+  checkOpenClaims(state, findings);
   return findings;
 }
 

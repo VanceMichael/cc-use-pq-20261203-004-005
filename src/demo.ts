@@ -117,12 +117,58 @@ export async function demo(): Promise<object> {
     assert.equal(view.data.balance.refundable, 0);
     const report = await client("GET", "/reports/cash?start=" + (start - 900000) + "&end=" + (end + 1), finance);
     assert.equal(report.data.totals.cash, 12500);
+    // 质保返修：同一阀门再次滴水，审核认定复查后由售后单直接派出返修预约。
+    now = end + 2 * 86_400_000;
+    await act("claim.open", owner, { order: "repair", id: "warranty-1", lineId: "valve",
+      kind: "warranty", issue: "换过的阀门又开始滴水", sha256: fingerprint("warranty-issue") });
+    await act("claim.assess", reviewer, { claim: "warranty-1", remedy: "revisit", cents: 0,
+      note: "在保内复发，安排上门复查" });
+    const revisitStart = now + 3_600_000;
+    const revisitEnd = revisitStart + 3_600_000;
+    await act("shift.register", desk, { id: "revisit-shift", employee: tech.id, area: "north",
+      categories: ["plumbing"], start: revisitStart, end: revisitEnd });
+    await act("stock.adjust", desk, { area: "north", code: "valve", amount: 1, reason: "返修携带备件" });
+    await act("revisit.schedule", desk, { claim: "warranty-1", id: "revisit-1",
+      shift: "revisit-shift", start: revisitStart, end: revisitStart + 3_600_000,
+      durationMinutes: 45, parts: [{ code: "valve", quantity: 1 }] });
+    now = revisitStart + 60_000;
+    await act("revisit.begin", tech, { revisit: "revisit-1" });
+    await act("revisit.diagnose", tech, { revisit: "revisit-1", cause: "original",
+      finding: "原更换阀体密封圈失效，属于原件质量问题",
+      lines: [{ lineId: "valve", note: "上次安装的阀门" }], sha256: fingerprint("diagnosis") });
+    for (const kind of ["before", "after", "serial"] as const) {
+      const eid = "revisit-valve-" + kind;
+      await act("revisit.evidence", tech, { id: eid, revisit: "revisit-1", lineId: "valve",
+        kind, sha256: fingerprint(eid), note: "返修凭证 " + eid });
+    }
+    await act("revisit.work", tech, { revisit: "revisit-1", lineId: "valve", branch: "free",
+      quantity: 1, evidenceIds: ["revisit-valve-before", "revisit-valve-after", "revisit-valve-serial"],
+      outcome: "免费更换失效阀体" });
+    const revisitDone = await act<{ digest: string }>("revisit.completion.send", tech,
+      { revisit: "revisit-1" });
+    const revisitConfirm = await act<{ invoice?: unknown }>("revisit.completion.confirm", owner,
+      { revisit: "revisit-1", digest: revisitDone.digest });
+    assert.equal(revisitConfirm.invoice, undefined);
+    await act("claim.resolve", reviewer, { claim: "warranty-1", note: "原件问题已免费返修，客户无需再付" });
+    // 同一故障再次投诉：接续到首次质保受理，沿用其固定的在保资格。
+    now = revisitEnd + 80 * 86_400_000;
+    await act("claim.open", owner, { order: "repair", id: "warranty-2", lineId: "valve",
+      kind: "warranty", followOf: "warranty-1", issue: "同一阀门位置再次滴水",
+      sha256: fingerprint("follow-up") });
+    const chain = await client("GET", "/claims/warranty-2", owner);
+    assert.deepEqual(chain.data.chain.map((x: { id: string }) => x.id), ["warranty-1", "warranty-2"]);
+    assert.equal(chain.data.revisits[0]?.id, "revisit-1");
+    const cashReport = await client(
+      "GET", "/reports/cash?start=" + (start - 900000) + "&end=" + (revisitEnd + 1), finance);
+    assert.equal(cashReport.data.totals.cash, 12500);
     return {
       工单: view.data.order.outcome,
       材料不足拦截: refused.code,
       报价与原账单金额分: invoice.originalCents,
       售后结算金额分: view.data.balance.net,
-      结算净收分: report.data.totals.cash,
+      返修是否另出账单: revisitConfirm.invoice === undefined ? "免费无账单" : "有误",
+      接续投诉链条: chain.data.chain.map((x: { id: string }) => x.id).join(">"),
+      结算净收分: cashReport.data.totals.cash,
     };
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

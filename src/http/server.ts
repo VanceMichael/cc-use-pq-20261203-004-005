@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { integer, requireRule, RuleError } from "../domain/shared.js";
 import type { Ledger } from "../persistence/database.js";
 import { handlers } from "../service/actions.js";
-import { cashStatement, offeredVisits, orderDetail, orderJournal, publicPrices, warehouseView } from "../service/queries.js";
+import { cashStatement, claimDetail, offeredVisits, orderDetail, orderJournal, publicPrices, revisitDetailView, warehouseView } from "../service/queries.js";
 import { roster } from "../dispatch/roster.js";
 import { finalDossier } from "../operations/dossier.js";
 import { deskQueue } from "../operations/worklist.js";
@@ -96,6 +96,14 @@ async function route(req: IncomingMessage, res: ServerResponse, db: Ledger): Pro
   }
   if (resource === "roster" && id && !suffix) {
     send(res, 200, roster(db, id, { start: numberParam(url, "start"), end: numberParam(url, "end") }, actor));
+    return;
+  }
+  if (resource === "claims" && id && !suffix) {
+    send(res, 200, claimDetail(db, id, actor));
+    return;
+  }
+  if (resource === "revisits" && id && !suffix) {
+    send(res, 200, revisitDetailView(db, id, actor));
     return;
   }
   if (resource === "stock" && id && suffix) {
